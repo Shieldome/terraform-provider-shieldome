@@ -15,7 +15,10 @@ import (
 	"github.com/shieldome/terraform-provider-shieldome/internal/client"
 )
 
-const defaultBaseURL = "https://app.shieldome.com"
+const (
+	defaultBaseURL        = "https://app.shieldome.com"
+	defaultProtectBaseURL = "https://protect.shieldome.com"
+)
 
 var _ provider.Provider = &shieldomeProvider{}
 
@@ -24,8 +27,18 @@ type shieldomeProvider struct {
 }
 
 type providerModel struct {
-	APIKey  types.String `tfsdk:"api_key"`
-	BaseURL types.String `tfsdk:"base_url"`
+	APIKey           types.String `tfsdk:"api_key"`
+	BaseURL          types.String `tfsdk:"base_url"`
+	ProtectAPIKey    types.String `tfsdk:"protect_api_key"`
+	ProtectBaseURL   types.String `tfsdk:"protect_base_url"`
+	ProtectAutoApply types.Bool   `tfsdk:"protect_auto_apply"`
+}
+
+// providerData is handed to every resource: a client per product (nil when its key is not set).
+type providerData struct {
+	scan      *client.Client
+	protect   *client.Client
+	autoApply bool
 }
 
 func New(version string) func() provider.Provider {
@@ -39,12 +52,29 @@ func (p *shieldomeProvider) Metadata(_ context.Context, _ provider.MetadataReque
 
 func (p *shieldomeProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Manage Shieldome authorized sites, domain verification, scheduled scans and scan profiles, and read scan results.",
+		Description: "Manage Shieldome Scan (authorized sites, domain verification, scheduled scans, scan profiles, " +
+			"scan results) and Shieldome Protect (WAF sites, access rules, rate limits, Traffic rules, tags).",
 		Attributes: map[string]schema.Attribute{
-			"api_key": schema.StringAttribute{
-				Description: "Shieldome API key (Account -> API Keys). Can also be set with SHIELDOME_API_KEY.",
+			"protect_api_key": schema.StringAttribute{
+				Description: "Shieldome Protect API key (protect.shieldome.com -> Settings -> API keys, role admin). " +
+					"Can also be set with SHIELDOME_PROTECT_API_KEY. Needed only for shieldome_protect_* resources.",
+				Optional:  true,
+				Sensitive: true,
+			},
+			"protect_base_url": schema.StringAttribute{
+				Description: "Shieldome Protect URL. Defaults to " + defaultProtectBaseURL + " or SHIELDOME_PROTECT_BASE_URL.",
 				Optional:    true,
-				Sensitive:   true,
+			},
+			"protect_auto_apply": schema.BoolAttribute{
+				Description: "Apply and publish each Shieldome Protect change right away (default true). With false, " +
+					"changes stay in the site's draft until applied in the dashboard or with POST /api/v1/sites/{id}/apply.",
+				Optional: true,
+			},
+			"api_key": schema.StringAttribute{
+				Description: "Shieldome Scan API key (Account -> API Keys). Can also be set with SHIELDOME_API_KEY. " +
+					"Needed for every resource that is not shieldome_protect_*.",
+				Optional:  true,
+				Sensitive: true,
 			},
 			"base_url": schema.StringAttribute{
 				Description: "API base URL. Defaults to " + defaultBaseURL + " or SHIELDOME_BASE_URL (self-hosted installations).",
@@ -60,30 +90,39 @@ func (p *shieldomeProvider) Configure(ctx context.Context, req provider.Configur
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if cfg.APIKey.IsUnknown() || cfg.BaseURL.IsUnknown() {
+	if cfg.APIKey.IsUnknown() || cfg.BaseURL.IsUnknown() || cfg.ProtectAPIKey.IsUnknown() || cfg.ProtectBaseURL.IsUnknown() {
 		resp.Diagnostics.AddError("Unknown provider configuration",
-			"api_key and base_url must be known when the provider is configured.")
+			"api_key, base_url, protect_api_key and protect_base_url must be known when the provider is configured.")
 		return
 	}
-	key := os.Getenv("SHIELDOME_API_KEY")
-	if !cfg.APIKey.IsNull() {
-		key = cfg.APIKey.ValueString()
+	pick := func(v types.String, env, def string) string {
+		if !v.IsNull() {
+			return v.ValueString()
+		}
+		if e := os.Getenv(env); e != "" {
+			return e
+		}
+		return def
 	}
-	base := os.Getenv("SHIELDOME_BASE_URL")
-	if !cfg.BaseURL.IsNull() {
-		base = cfg.BaseURL.ValueString()
-	}
-	if base == "" {
-		base = defaultBaseURL
-	}
-	if key == "" {
+	key := pick(cfg.APIKey, "SHIELDOME_API_KEY", "")
+	base := pick(cfg.BaseURL, "SHIELDOME_BASE_URL", defaultBaseURL)
+	pkey := pick(cfg.ProtectAPIKey, "SHIELDOME_PROTECT_API_KEY", "")
+	pbase := pick(cfg.ProtectBaseURL, "SHIELDOME_PROTECT_BASE_URL", defaultProtectBaseURL)
+	if key == "" && pkey == "" {
 		resp.Diagnostics.AddAttributeError(path.Root("api_key"), "Missing API key",
-			"Set api_key in the provider block or the SHIELDOME_API_KEY environment variable.")
+			"Set api_key (Shieldome Scan) and/or protect_api_key (Shieldome Protect) in the provider block, "+
+				"or SHIELDOME_API_KEY / SHIELDOME_PROTECT_API_KEY.")
 		return
 	}
-	c := client.New(base, key, p.version)
-	resp.ResourceData = c
-	resp.DataSourceData = c
+	d := &providerData{autoApply: cfg.ProtectAutoApply.IsNull() || cfg.ProtectAutoApply.ValueBool()}
+	if key != "" {
+		d.scan = client.New(base, key, p.version)
+	}
+	if pkey != "" {
+		d.protect = client.NewProtect(pbase, pkey, p.version)
+	}
+	resp.ResourceData = d
+	resp.DataSourceData = d
 }
 
 func (p *shieldomeProvider) Resources(_ context.Context) []func() resource.Resource {
@@ -92,6 +131,11 @@ func (p *shieldomeProvider) Resources(_ context.Context) []func() resource.Resou
 		NewSiteVerificationResource,
 		NewScheduledScanResource,
 		NewScanProfileResource,
+		NewProtectSiteResource,
+		NewProtectAccessRuleResource,
+		NewProtectRateLimitResource,
+		NewProtectTrafficRuleResource,
+		NewProtectTagResource,
 	}
 }
 
@@ -101,17 +145,39 @@ func (p *shieldomeProvider) DataSources(_ context.Context) []func() datasource.D
 	}
 }
 
-// clientFrom is the shared Configure body of every resource and data source.
+// clientFrom is the shared Configure body of every Shieldome Scan resource and data source.
 func clientFrom(data any, diags interface{ AddError(string, string) }) *client.Client {
 	if data == nil {
 		return nil // provider not configured yet (validation phase)
 	}
-	c, ok := data.(*client.Client)
+	d, ok := data.(*providerData)
 	if !ok {
 		diags.AddError("Unexpected provider data", "internal error: provider data is not a Shieldome client")
 		return nil
 	}
-	return c
+	if d.scan == nil {
+		diags.AddError("Missing Shieldome Scan API key",
+			"This resource uses Shieldome Scan: set api_key in the provider block or SHIELDOME_API_KEY.")
+	}
+	return d.scan
+}
+
+// protectFrom is the Configure body of every shieldome_protect_* resource.
+func protectFrom(data any, diags interface{ AddError(string, string) }) (*client.Client, bool) {
+	if data == nil {
+		return nil, true
+	}
+	d, ok := data.(*providerData)
+	if !ok {
+		diags.AddError("Unexpected provider data", "internal error: provider data is not a Shieldome client")
+		return nil, true
+	}
+	if d.protect == nil {
+		diags.AddError("Missing Shieldome Protect API key",
+			"Set protect_api_key in the provider block or SHIELDOME_PROTECT_API_KEY "+
+				"(protect.shieldome.com -> Settings -> API keys).")
+	}
+	return d.protect, d.autoApply
 }
 
 func strOrEmpty(s *string) string {

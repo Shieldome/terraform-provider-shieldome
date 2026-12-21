@@ -48,6 +48,14 @@ See [docs/](docs/) for every resource and data source, and [examples/](examples/
 | `shieldome_scheduled_scan` | A recurring scan (Gold-tier plan) |
 | `shieldome_scan_profile` | Saved scan settings, including authentication and custom headers |
 | `shieldome_latest_scan` (data) | The newest completed scan of a URL: risk score and finding counts |
+| `shieldome_protect_site` | A website behind Shieldome Protect (WAF) and its settings |
+| `shieldome_protect_access_rule` | An access rule of a Protect site |
+| `shieldome_protect_rate_limit` | A rate limit of a Protect site |
+| `shieldome_protect_traffic_rule` | A Traffic rule (redirect, header, rewrite, ...) of a Protect site |
+| `shieldome_protect_tag` | A named list of IPs, networks and countries of the Protect account |
+
+Shieldome Protect resources use `protect_api_key` (protect.shieldome.com -> Settings -> API keys);
+see [examples/protect](examples/protect/main.tf).
 
 Authorized sites cannot be removed self-service, so destroying a `shieldome_site` removes it
 from the Terraform state only and warns; removal from the account is by support ticket.

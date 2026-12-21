@@ -41,6 +41,8 @@ type Client struct {
 	APIKey    string
 	HTTP      *http.Client
 	UserAgent string
+	// bearer sends the key as "Authorization: Bearer" (Shieldome Protect) instead of X-Shieldome-Key (Scan).
+	bearer bool
 }
 
 func New(baseURL, apiKey, version string) *Client {
@@ -50,6 +52,13 @@ func New(baseURL, apiKey, version string) *Client {
 		HTTP:      &http.Client{Timeout: 60 * time.Second},
 		UserAgent: "terraform-provider-shieldome/" + version,
 	}
+}
+
+// NewProtect is a client for the Shieldome Protect API (protect.shieldome.com/api/v1).
+func NewProtect(baseURL, apiKey, version string) *Client {
+	c := New(baseURL, apiKey, version)
+	c.bearer = true
+	return c
 }
 
 // Do sends a JSON request and decodes a JSON answer into out (may be nil).
@@ -66,7 +75,11 @@ func (c *Client) Do(ctx context.Context, method, path string, body, out any) err
 	if err != nil {
 		return err
 	}
-	req.Header.Set(APIKeyHeader, c.APIKey)
+	if c.bearer {
+		req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	} else {
+		req.Header.Set(APIKeyHeader, c.APIKey)
+	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", c.UserAgent)
 	if body != nil {
@@ -86,10 +99,14 @@ func (c *Client) Do(ctx context.Context, method, path string, body, out any) err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		var e struct {
-			Error string `json:"error"`
-			Code  string `json:"code"`
+			Error  string   `json:"error"`
+			Code   string   `json:"code"`
+			Errors []string `json:"errors"`
 		}
 		_ = json.Unmarshal(data, &e)
+		if len(e.Errors) > 0 {
+			e.Error = strings.Join(e.Errors, "; ")
+		}
 		if e.Error == "" {
 			e.Error = strings.TrimSpace(string(data))
 			if len(e.Error) > 300 {
