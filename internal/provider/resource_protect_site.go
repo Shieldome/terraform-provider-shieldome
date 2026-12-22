@@ -70,7 +70,9 @@ func (r *protectSiteResource) Schema(_ context.Context, _ resource.SchemaRequest
 				Description: "Site settings as JSON, e.g. jsonencode({ mode = \"blocking\", aliases = [\"www.shop.example.com\"] }). " +
 					"Keys: mode, paranoia, app_stack, origins_extra, origin_lb, health, aliases, exclusions, bots, api_paths, " +
 					"real_ip, tls, mtls, waf_plugins, waf_static, log_body, log_body_all, log_body_paths, cache, compress, " +
-					"server_timing, ports, general. Keys left out keep their current value. Manage access rules, rate " +
+					"server_timing, ports, general, pages, api_schema, client_side, response_inspect, graphql, auto_mitigate, " +
+					"decoys, wp_hardening, form_protect, session_bind, waiting_room, jwt. Keys left out keep their current " +
+					"value. Manage access rules, rate " +
 					"limits and Traffic rules with their own resources, not here.",
 				Optional: true,
 			},
