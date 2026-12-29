@@ -142,7 +142,13 @@ func (r *protectItemResource) Read(ctx context.Context, req resource.ReadRequest
 		return
 	}
 	if cur := client.Canonical(without(item, "id")); cur != loadEff(ctx, req.Private) {
-		st.Definition = types.StringValue(cur) // changed outside Terraform (or just imported)
+		// Changed outside Terraform, or just imported. The server fills in empty fields (paths = [] and the like);
+		// they are left out, so a configuration that does not write them shows no diff.
+		srv := client.Canonical(pruneEmpty(without(item, "id")))
+		if old, err := parseObject(st.Definition.ValueString(), "definition"); err != nil ||
+			client.Canonical(pruneEmpty(without(old, "id", "position"))) != srv {
+			st.Definition = types.StringValue(srv)
+		}
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, st)...)
 }

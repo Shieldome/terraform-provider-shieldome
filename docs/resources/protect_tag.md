@@ -43,7 +43,8 @@ resource "shieldome_protect_tag" "bad_agents" {
 - `values` (Set of String) A value list instead of addresses. A value matches exactly; `*` at the start or
   the end matches any text there (`curl/*`, `*.bak`, `*sqlmap*`); case does not matter. Use it in a
   condition with `op = "in_list"` on a text field, for example `{ field = "ua", op = "in_list", values = ["bad-agents"] }`.
-  Cannot be combined with `cidrs`, `asns` or `countries`; switching a tag between the two kinds replaces it.
+  Cannot be combined with `cidrs`, `asns` or `countries`; a tag can switch between the two kinds only while no rule uses it
+  (remove it from the rules in one apply, change its kind in the next).
 
 At least one entry is required.
 

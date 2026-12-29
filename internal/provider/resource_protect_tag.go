@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -13,7 +14,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -39,11 +39,6 @@ type protectTagModel struct {
 	Values      types.Set    `tfsdk:"values"`
 }
 
-// kindChanged: a tag is either a network list or a value list, and the API does not change the kind of a tag.
-func kindChanged(_ context.Context, req planmodifier.SetRequest, resp *setplanmodifier.RequiresReplaceIfFuncResponse) {
-	resp.RequiresReplace = !req.StateValue.IsNull() != !req.PlanValue.IsNull()
-}
-
 func NewProtectTagResource() resource.Resource { return &protectTagResource{} }
 
 func (r *protectTagResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -52,7 +47,8 @@ func (r *protectTagResource) Metadata(_ context.Context, req resource.MetadataRe
 
 func (r *protectTagResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	set := func(desc string) schema.SetAttribute {
-		return schema.SetAttribute{Description: desc, ElementType: types.StringType, Optional: true}
+		return schema.SetAttribute{Description: desc, ElementType: types.StringType, Optional: true,
+			PlanModifiers: []planmodifier.Set{sameEntries{}}}
 	}
 	resp.Schema = schema.Schema{
 		Description: "A tag of the account: a named list of IP addresses, CIDR ranges, networks (AS numbers) and " +
@@ -74,16 +70,13 @@ func (r *protectTagResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Description: "A value list instead of addresses: User-Agents, paths, header or cookie values, JA4 " +
 					"fingerprints, for conditions such as {field = \"ua\", op = \"in_list\"}. A value matches exactly; " +
 					"* at the start or the end matches any text there (curl/*, *.bak, *sqlmap*). Case does not matter. " +
-					"Cannot be combined with cidrs, asns or countries; switching between the two kinds creates a new tag.",
+					"Cannot be combined with cidrs, asns or countries; a tag can switch between the two kinds only while no rule uses it.",
 				ElementType: types.StringType,
 				Optional:    true,
 				Validators: []validator.Set{
 					setvalidator.SizeAtLeast(1),
 					setvalidator.ConflictsWith(path.MatchRoot("cidrs"), path.MatchRoot("asns"), path.MatchRoot("countries")),
 				},
-				PlanModifiers: []planmodifier.Set{setplanmodifier.RequiresReplaceIf(kindChanged,
-					"A tag cannot change between an address list and a value list.",
-					"A tag cannot change between an address list and a value list.")},
 			},
 		},
 	}
@@ -144,15 +137,78 @@ func setOrNull(ctx context.Context, vals []string, was types.Set) (types.Set, di
 	return types.SetValueFrom(ctx, types.StringType, vals)
 }
 
+// entryKey is what the server makes of an entry: 198.51.100.7 is 198.51.100.7/32, AS64500 is 64500, rs is RS.
+func entryKey(v string) string {
+	v = strings.ToUpper(strings.TrimSpace(v))
+	v = strings.TrimSuffix(strings.TrimSuffix(v, "/32"), "/128")
+	return strings.TrimPrefix(v, "AS")
+}
+
+// sameForm writes the server's entries the way the configuration (the previous state) wrote them, so the server's
+// normalization is not a diff; entries the state does not have keep the short form (no /32, AS numbers as digits).
+func sameForm(ctx context.Context, server []string, was types.Set) []string {
+	prev := map[string]string{}
+	if !was.IsNull() && !was.IsUnknown() {
+		var vals []string
+		was.ElementsAs(ctx, &vals, false)
+		for _, v := range vals {
+			prev[entryKey(v)] = v
+		}
+	}
+	out := make([]string, 0, len(server))
+	for _, v := range server {
+		if p, ok := prev[entryKey(v)]; ok {
+			out = append(out, p)
+		} else {
+			out = append(out, strings.TrimSuffix(strings.TrimSuffix(v, "/32"), "/128"))
+		}
+	}
+	return out
+}
+
+// sameEntries keeps the state when the configuration lists the same entries in another form (AS64500 and 64500,
+// 198.51.100.7 and 198.51.100.7/32, rs and RS), as after an import.
+type sameEntries struct{}
+
+func (sameEntries) Description(context.Context) string {
+	return "Entries the server normalizes the same way are not a change."
+}
+func (m sameEntries) MarkdownDescription(ctx context.Context) string { return m.Description(ctx) }
+
+func (sameEntries) PlanModifySet(ctx context.Context, req planmodifier.SetRequest, resp *planmodifier.SetResponse) {
+	if req.StateValue.IsNull() || req.PlanValue.IsNull() || req.PlanValue.IsUnknown() || req.StateValue.IsUnknown() {
+		return
+	}
+	keys := func(v types.Set) map[string]bool {
+		var vals []string
+		v.ElementsAs(ctx, &vals, false)
+		out := map[string]bool{}
+		for _, x := range vals {
+			out[entryKey(x)] = true
+		}
+		return out
+	}
+	a, b := keys(req.StateValue), keys(req.PlanValue)
+	if len(a) != len(b) {
+		return
+	}
+	for k := range a {
+		if !b[k] {
+			return
+		}
+	}
+	resp.PlanValue = req.StateValue
+}
+
 func (r *protectTagResource) fromServer(ctx context.Context, m *protectTagModel, t *client.ProtectTag) (d diag.Diagnostics) {
 	e := serverEntries(t)
 	var dd diag.Diagnostics
 	m.Description = types.StringValue(t.Description)
-	m.CIDRs, dd = setOrNull(ctx, e["cidrs"], m.CIDRs)
+	m.CIDRs, dd = setOrNull(ctx, sameForm(ctx, e["cidrs"], m.CIDRs), m.CIDRs)
 	d.Append(dd...)
-	m.ASNs, dd = setOrNull(ctx, e["asns"], m.ASNs)
+	m.ASNs, dd = setOrNull(ctx, sameForm(ctx, e["asns"], m.ASNs), m.ASNs)
 	d.Append(dd...)
-	m.Countries, dd = setOrNull(ctx, e["countries"], m.Countries)
+	m.Countries, dd = setOrNull(ctx, sameForm(ctx, e["countries"], m.Countries), m.Countries)
 	d.Append(dd...)
 	m.Values, dd = setOrNull(ctx, e["values"], m.Values)
 	d.Append(dd...)

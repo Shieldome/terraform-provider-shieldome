@@ -70,3 +70,7 @@ resource "shieldome_protect_site" "shop" {
 ```shell
 terraform import shieldome_protect_site.shop 12
 ```
+
+An import does not know which `settings` keys your configuration manages, so the first plan after it shows
+`settings` as added. Applying it sends the same values and does not create a new configuration version.
+

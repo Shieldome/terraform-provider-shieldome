@@ -83,3 +83,42 @@ func applyDiags(a *client.ApplyResult) (d diag.Diagnostics) {
 	}
 	return
 }
+
+// pruneEmpty drops keys whose value is null, "", [] or {} (at any depth): the API adds them as defaults.
+func pruneEmpty(m map[string]any) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		if v = pruneValue(v); !isEmpty(v) {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func pruneValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		return pruneEmpty(x)
+	case []any:
+		out := make([]any, len(x))
+		for i, e := range x {
+			out[i] = pruneValue(e)
+		}
+		return out
+	}
+	return v
+}
+
+func isEmpty(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return true
+	case string:
+		return x == ""
+	case []any:
+		return len(x) == 0
+	case map[string]any:
+		return len(x) == 0
+	}
+	return false
+}

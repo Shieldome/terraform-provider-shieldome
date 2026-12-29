@@ -233,13 +233,13 @@ func TestProtectLifecycle(t *testing.T) {
 				),
 			},
 			{
-				// A value list cannot become an address list in place: the plan replaces the tag.
+				// A tag changes kind in place (the server allows it while no rule uses the tag).
 				Config: strings.Replace(protectConfig(srv.URL, rule1, "30"), `values = ["*sqlmap*", "curl/*"]`,
 					`cidrs = ["192.0.2.1"]`, 1),
 				PlanOnly:           true,
 				ExpectNonEmptyPlan: true,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PostApplyPostRefresh: []plancheck.PlanCheck{
-					plancheck.ExpectResourceAction("shieldome_protect_tag.bad_agents", plancheck.ResourceActionReplace),
+					plancheck.ExpectResourceAction("shieldome_protect_tag.bad_agents", plancheck.ResourceActionUpdate),
 				}},
 			},
 			{
@@ -345,4 +345,71 @@ func (f *fakeProtect) serveTags(w http.ResponseWriter, r *http.Request, p []stri
 		delete(f.tags, id)
 		reply(w, 200, map[string]any{"deleted": t["name"]})
 	}
+}
+
+// Objects made in the dashboard and then imported: the server's defaults (paths = [], /32, AS numbers as digits)
+// must not show as a diff against a configuration that does not write them.
+func TestProtectImportNoDiff(t *testing.T) {
+	_, srv := newFakeProtect(t)
+	call := func(method, p string, body any) map[string]any {
+		b, _ := json.Marshal(body)
+		req, _ := http.NewRequest(method, srv.URL+p, strings.NewReader(string(b)))
+		req.Header.Set("Authorization", "Bearer spk_test")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return out
+	}
+	var rule string
+	cfg := func() string {
+		return fmt.Sprintf(`
+provider "shieldome" {
+  protect_base_url = %q
+  protect_api_key  = "spk_test"
+}
+import {
+  to = shieldome_protect_tag.office
+  id = "2"
+}
+import {
+  to = shieldome_protect_access_rule.admin
+  id = "1/%s"
+}
+resource "shieldome_protect_tag" "office" {
+  name      = "office"
+  cidrs     = ["198.51.100.7", "203.0.113.0/24"]
+  asns      = ["AS64500"]
+  countries = ["RS"]
+}
+resource "shieldome_protect_access_rule" "admin" {
+  site_id    = "1"
+  definition = jsonencode({ name = "admin", action = "allow", paths = ["/admin"], tags = ["office"] })
+}
+`, srv.URL, rule)
+	}
+	call("POST", "/api/v1/sites", map[string]any{"domain": "shop.example.com", "origin": "https://203.0.113.10"})
+	call("POST", "/api/v1/tags", map[string]any{"name": "office", "entries": map[string]any{
+		"cidrs": []any{"198.51.100.7", "203.0.113.0/24"}, "asns": []any{"AS64500"}, "countries": []any{"RS"}}})
+	out := call("POST", "/api/v1/sites/1/access-rules", map[string]any{"name": "admin", "action": "allow",
+		"paths": []any{"/admin"}, "tags": []any{"office"}})
+	res, _ := out["result"].(map[string]any)
+	if res == nil {
+		res = out
+	}
+	rule, _ = res["id"].(string)
+	if rule == "" {
+		t.Fatalf("seed rule: %v", out)
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			// The plan that imports must change nothing (no update of either object).
+			{Config: cfg(), PlanOnly: true},
+		},
+	})
 }
