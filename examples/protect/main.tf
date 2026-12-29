@@ -22,13 +22,26 @@ resource "shieldome_protect_tag" "office" {
   cidrs = ["198.51.100.0/24"]
 }
 
+resource "shieldome_protect_tag" "bad_agents" {
+  name   = "bad-agents"
+  values = ["*sqlmap*", "python-requests/*"]
+}
+
 resource "shieldome_protect_access_rule" "admin" {
   site_id = shieldome_protect_site.shop.id
   definition = jsonencode({
     name   = "admin only from the office"
     action = "block"
-    paths  = ["/wp-admin"]
-    tags   = [shieldome_protect_tag.office.name]
+    cond = {
+      match = "all"
+      items = [
+        { field = "path", op = "prefix", values = ["/wp-admin"] },
+        { match = "any", items = [
+          { field = "ip", op = "in_list", values = [shieldome_protect_tag.office.name], not = true },
+          { field = "ua", op = "in_list", values = [shieldome_protect_tag.bad_agents.name] },
+        ] },
+      ]
+    }
   })
 }
 

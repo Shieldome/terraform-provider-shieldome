@@ -3,9 +3,11 @@ package provider
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -179,6 +181,11 @@ resource "shieldome_protect_tag" "office" {
   countries = ["rs"]
 }
 
+resource "shieldome_protect_tag" "bad_agents" {
+  name   = "bad-agents"
+  values = ["*sqlmap*", "curl/*"]
+}
+
 resource "shieldome_protect_access_rule" "admin" {
   site_id    = shieldome_protect_site.shop.id
   definition = jsonencode(%s)
@@ -188,7 +195,11 @@ resource "shieldome_protect_access_rule" "admin" {
 
 func TestProtectLifecycle(t *testing.T) {
 	f, srv := newFakeProtect(t)
-	rule1 := `{ name = "admin", action = "block", paths = ["/admin"], tags = [shieldome_protect_tag.office.name] }`
+	rule1 := `{ name = "admin", action = "block", cond = { match = "all", items = [
+	  { field = "path", op = "prefix", values = ["/admin"] },
+	  { match = "any", items = [
+	    { field = "ip", op = "in_list", values = [shieldome_protect_tag.office.name], not = true },
+	    { field = "ua", op = "in_list", values = [shieldome_protect_tag.bad_agents.name] } ] } ] } }`
 	rule2 := `{ name = "admin", action = "allow", paths = ["/admin"] }`
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: factories,
@@ -201,8 +212,35 @@ func TestProtectLifecycle(t *testing.T) {
 					resource.TestCheckResourceAttr("shieldome_protect_site.shop", "applied_version", "1"),
 					resource.TestCheckResourceAttrSet("shieldome_protect_access_rule.admin", "rule_id"),
 					resource.TestCheckResourceAttr("shieldome_protect_tag.office", "cidrs.#", "2"),
+					resource.TestCheckResourceAttr("shieldome_protect_tag.bad_agents", "values.#", "2"),
+					resource.TestCheckNoResourceAttr("shieldome_protect_tag.bad_agents", "cidrs"),
+					func(_ *terraform.State) error {
+						f.mu.Lock()
+						defer f.mu.Unlock()
+						r := f.only()["config"].(map[string]any)["access_rules"].([]any)[0].(map[string]any)
+						c, _ := r["cond"].(map[string]any)
+						if c == nil || len(c["items"].([]any)) != 2 {
+							return fmt.Errorf("cond not sent: %v", r)
+						}
+						for _, t := range f.tags {
+							if t["name"] == "bad-agents" && len(t["entries"].(map[string]any)["values"].([]any)) != 2 {
+								return fmt.Errorf("value list not sent: %v", t)
+							}
+						}
+						return nil
+					},
 					func(_ *terraform.State) error { return nil },
 				),
+			},
+			{
+				// A value list cannot become an address list in place: the plan replaces the tag.
+				Config: strings.Replace(protectConfig(srv.URL, rule1, "30"), `values = ["*sqlmap*", "curl/*"]`,
+					`cidrs = ["192.0.2.1"]`, 1),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PostApplyPostRefresh: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("shieldome_protect_tag.bad_agents", plancheck.ResourceActionReplace),
+				}},
 			},
 			{
 				Config: protectConfig(srv.URL, rule2, "60"),
@@ -262,6 +300,10 @@ func (f *fakeProtect) only() map[string]any {
 func (f *fakeProtect) serveTags(w http.ResponseWriter, r *http.Request, p []string, body map[string]any) {
 	norm := func(b map[string]any) map[string]any {
 		e := b["entries"].(map[string]any)
+		if vals, ok := e["values"].([]any); ok {
+			sort.Slice(vals, func(i, j int) bool { return vals[i].(string) < vals[j].(string) })
+			return map[string]any{"values": vals}
+		}
 		cidrs := []any{}
 		for _, c := range e["cidrs"].([]any) {
 			if !strings.Contains(c.(string), "/") {

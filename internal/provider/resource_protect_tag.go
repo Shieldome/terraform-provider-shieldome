@@ -7,13 +7,16 @@ import (
 	"sort"
 	"strconv"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/shieldome/terraform-provider-shieldome/internal/client"
@@ -33,6 +36,12 @@ type protectTagModel struct {
 	CIDRs       types.Set    `tfsdk:"cidrs"`
 	ASNs        types.Set    `tfsdk:"asns"`
 	Countries   types.Set    `tfsdk:"countries"`
+	Values      types.Set    `tfsdk:"values"`
+}
+
+// kindChanged: a tag is either a network list or a value list, and the API does not change the kind of a tag.
+func kindChanged(_ context.Context, req planmodifier.SetRequest, resp *setplanmodifier.RequiresReplaceIfFuncResponse) {
+	resp.RequiresReplace = !req.StateValue.IsNull() != !req.PlanValue.IsNull()
 }
 
 func NewProtectTagResource() resource.Resource { return &protectTagResource{} }
@@ -47,8 +56,8 @@ func (r *protectTagResource) Schema(_ context.Context, _ resource.SchemaRequest,
 	}
 	resp.Schema = schema.Schema{
 		Description: "A tag of the account: a named list of IP addresses, CIDR ranges, networks (AS numbers) and " +
-			"countries that access rules, rate limits and Traffic rules refer to by name. Only this account sees it. " +
-			"A change to a tag that live rules use is published at once.",
+			"countries, or a value list (values), that access rules, rate limits and Traffic rules refer to by name. " +
+			"Only this account sees it. A change to a tag that live rules use is published at once.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{Computed: true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
@@ -61,6 +70,21 @@ func (r *protectTagResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			"cidrs":       set("IP addresses and CIDR ranges, e.g. 203.0.113.0/24."),
 			"asns":        set("AS numbers, e.g. 64500 or AS64500."),
 			"countries":   set("ISO country codes, e.g. RS."),
+			"values": schema.SetAttribute{
+				Description: "A value list instead of addresses: User-Agents, paths, header or cookie values, JA4 " +
+					"fingerprints, for conditions such as {field = \"ua\", op = \"in_list\"}. A value matches exactly; " +
+					"* at the start or the end matches any text there (curl/*, *.bak, *sqlmap*). Case does not matter. " +
+					"Cannot be combined with cidrs, asns or countries; switching between the two kinds creates a new tag.",
+				ElementType: types.StringType,
+				Optional:    true,
+				Validators: []validator.Set{
+					setvalidator.SizeAtLeast(1),
+					setvalidator.ConflictsWith(path.MatchRoot("cidrs"), path.MatchRoot("asns"), path.MatchRoot("countries")),
+				},
+				PlanModifiers: []planmodifier.Set{setplanmodifier.RequiresReplaceIf(kindChanged,
+					"A tag cannot change between an address list and a value list.",
+					"A tag cannot change between an address list and a value list.")},
+			},
 		},
 	}
 }
@@ -79,13 +103,17 @@ func strs(ctx context.Context, s types.Set) []string {
 }
 
 func (r *protectTagResource) body(ctx context.Context, m *protectTagModel) map[string]any {
+	if !m.Values.IsNull() && !m.Values.IsUnknown() {
+		return map[string]any{"name": m.Name.ValueString(), "description": m.Description.ValueString(),
+			"entries": map[string]any{"values": strs(ctx, m.Values)}}
+	}
 	return map[string]any{"name": m.Name.ValueString(), "description": m.Description.ValueString(),
 		"entries": map[string]any{"cidrs": strs(ctx, m.CIDRs), "asns": strs(ctx, m.ASNs), "countries": strs(ctx, m.Countries)}}
 }
 
 func serverEntries(t *client.ProtectTag) map[string][]string {
 	out := map[string][]string{}
-	for _, k := range []string{"cidrs", "asns", "countries"} {
+	for _, k := range []string{"cidrs", "asns", "countries", "values"} {
 		vals := []string{}
 		if list, ok := t.Entries[k].([]any); ok {
 			for _, v := range list {
@@ -125,6 +153,8 @@ func (r *protectTagResource) fromServer(ctx context.Context, m *protectTagModel,
 	m.ASNs, dd = setOrNull(ctx, e["asns"], m.ASNs)
 	d.Append(dd...)
 	m.Countries, dd = setOrNull(ctx, e["countries"], m.Countries)
+	d.Append(dd...)
+	m.Values, dd = setOrNull(ctx, e["values"], m.Values)
 	d.Append(dd...)
 	return
 }

@@ -6,7 +6,7 @@ description: |-
 
 # shieldome_protect_traffic_rule (Resource)
 
-Redirects, direct responses, rewrites, request and response headers, Cache-Control and a second origin, with optional conditions (`when`).
+Redirects, direct responses, rewrites, request and response headers, Cache-Control and a second origin, with optional conditions: `cond`, the same as in [access rules](protect_access_rule.md#conditions) (AND/OR, groups, lists), and `when` for the client certificate (and the older fields).
 
 The `definition` is the same JSON object that `GET /api/v1/sites/{id}/traffic-rules` returns for the entry,
 without its `id`. Shieldome validates it exactly like the dashboard and adds defaults; those defaults
